@@ -1,5 +1,7 @@
 #include "Motion_control.h"
 #include "MC_PULL_calibration.h"
+#include "slip_assist.h"
+#include "feed_guard.h"
 #include "ams.h"
 #include "ADC_DMA.h"
 #include "Flash_saves.h"
@@ -206,7 +208,7 @@ static bool g_key_sample_fresh = false;
 static constexpr uint8_t kKeyEmptyPublications = ADC_DMA_FILTER_BLOCKS + 1u;
 static uint8_t  g_on_use_low_latch[4]   = {0, 0, 0, 0};   // 1=stop motor latch
 static uint8_t  g_on_use_jam_latch[4]   = {0, 0, 0, 0};   // 1=real jam -> 0xF06F
-static uint32_t g_on_use_hi_pwm_us[4]   = {0u, 0u, 0u, 0u};
+static SlipAssist g_slip[4];
 
 static inline __attribute__((always_inline)) void MC_STU_RGB_set_latch(uint8_t ch, uint8_t r, uint8_t g, uint8_t b, uint64_t now_ms, uint8_t blink)
 {
@@ -779,6 +781,8 @@ enum class filament_motion_enum
 
 
 
+static void Motion_control_coast(uint8_t CHx);
+
 // ===== Motor control =====
 class _MOTOR_CONTROL
 {
@@ -812,6 +816,7 @@ public:
     static float x_prev[4];
 
     bool  send_hard = false;
+    FeedGuard feed_guard;
 
     _MOTOR_CONTROL(int _CHx) : CHx(_CHx) {}
 
@@ -835,8 +840,14 @@ public:
             g_on_use_low_latch[CHx] && !g_on_use_jam_latch[CHx])
         {
             g_on_use_low_latch[CHx] = 0u;
-            g_on_use_hi_pwm_us[CHx] = 0u;
         }
+
+        if (_motion == filament_motion_enum::filament_motion_send ||
+            _motion == filament_motion_enum::filament_motion_pull)
+            g_slip[CHx].reset();
+        else
+            g_slip[CHx].restart();
+        feed_guard.reset();
 
         pwm_zeroed = 0;
 
@@ -1055,6 +1066,47 @@ public:
         }
     }
 
+    // Loading: stop pushing when the gear turns but the buffer gains nothing.
+    void hold_slip_guard(float pct, float &x, bool &need_move, float &abs_err, bool &linear)
+    {
+        if (x * dir >= 0.0f) { feed_guard.hold_idle(); return; }
+        if (!feed_guard.hold(pct, fed_count())) return;
+        x = 0.0f;
+        need_move = false;
+        abs_err   = 0.0f;
+        linear    = false;
+    }
+
+    // Encoder counts grow while pulling back, so negate them for feed travel.
+    uint32_t fed_count() const { return 0u - encoder_count((uint8_t)CHx); }
+
+    void slip_output(SlipAssist::Action act)
+    {
+        PID_speed.clear();
+        PID_pressure.clear();
+        x_prev[CHx] = 0.0f;
+        pwm_zeroed = 0;
+
+        if (act == SlipAssist::PUSH)
+        {
+            Motion_control_set_PWM(CHx, (dir > 0.0f) ? -g_slip[CHx].pwm() : g_slip[CHx].pwm());
+            return;
+        }
+        if (act == SlipAssist::COAST)
+        {
+            Motion_control_coast(CHx);
+            return;
+        }
+
+        g_on_use_low_latch[CHx] = 1u;
+        g_on_use_jam_latch[CHx] = 1u;
+        auto &A = ams[motion_control_ams_num];
+        if (A.now_filament_num == (uint8_t)CHx) A.pressure = 0xF06Fu;
+        MC_STU_RGB_set(CHx, 0xFF, 0x00, 0x00);
+        pwm_zeroed = 1;
+        Motion_control_set_PWM(CHx, 0);
+    }
+
     void run(float time_E, uint64_t now_ms)
     {
         if (!MC_PULL_calibration_is_valid((uint8_t)CHx)) {
@@ -1089,13 +1141,31 @@ public:
 
         if (motion == filament_motion_enum::filament_motion_pressure_ctrl_on_use && g_on_use_low_latch[CHx])
         {
-            g_on_use_hi_pwm_us[CHx] = 0u;
             PID_speed.clear();
             PID_pressure.clear();
             pwm_zeroed = 1;
             x_prev[CHx] = 0.0f;
             Motion_control_set_PWM(CHx, 0);
             return;
+        }
+
+        if (motion == filament_motion_enum::filament_motion_pressure_ctrl_on_use && g_slip[CHx].active())
+        {
+            if (MC_ONLINE_key_stu[CHx] == 0u || dir == 0.0f)
+            {
+                g_slip[CHx].reset();
+            }
+            else
+            {
+                const SlipAssist::Action act = g_slip[CHx].assist(
+                    (uint32_t)now_ms, time_E, MC_PULL_pct_f[CHx],
+                    MC_ON_USE_TARGET_PCT - 1.0f, fed_count());
+                if (act != SlipAssist::NORMAL)
+                {
+                    slip_output(act);
+                    return;
+                }
+            }
         }
 
         float speed_set = 0.0f;
@@ -1546,6 +1616,7 @@ public:
                     on_use_abs_err,
                     on_use_linear
                 );
+                hold_slip_guard(pct, x, on_use_need_move, on_use_abs_err, on_use_linear);
             }
             else if (motion == filament_motion_enum::filament_motion_stop_on_use)
             {
@@ -1738,6 +1809,7 @@ public:
                             on_use_abs_err,
                             on_use_linear
                         );
+                        hold_slip_guard(pct, x, on_use_need_move, on_use_abs_err, on_use_linear);
                     }
                     else
                     {
@@ -1758,6 +1830,9 @@ public:
                         {
                             speed_set = V;
                         }
+
+                        if (feed_guard.feed(pct, fed_count()) && speed_set > FeedGuard::SLOW_MM_S)
+                            speed_set = FeedGuard::SLOW_MM_S;
                     }
                 }
 
@@ -1768,6 +1843,14 @@ public:
 
                 if (do_speed_pid)
                     x = dir * PID_speed.caculate(now_speed - speed_set, time_E);
+
+                // Slowing down must not reverse the motor.
+                if (motion == filament_motion_enum::filament_motion_send && do_speed_pid &&
+                    feed_guard.active() && x * dir > 0.0f)
+                {
+                    x = 0.0f;
+                    PID_speed.clear();
+                }
             }
         }
         else
@@ -1949,73 +2032,23 @@ public:
 
         const int pwm_out0 = (int)x;
 
-        if (motion == filament_motion_enum::filament_motion_pressure_ctrl_on_use && !g_on_use_low_latch[CHx])
+        if (motion == filament_motion_enum::filament_motion_pressure_ctrl_on_use)
         {
             if (MC_ONLINE_key_stu[CHx] == 0u)
             {
-                g_on_use_hi_pwm_us[CHx] = 0u;
+                g_slip[CHx].reset();
             }
             else
             {
-                const float pct = MC_PULL_pct_f[CHx];
-
-                if (pct < 40.0f)
+                const bool hard_push = (dir != 0.0f) && ((float)pwm_out0 * dir < -800.0f);
+                const SlipAssist::Action act = g_slip[CHx].watch(
+                    (uint32_t)now_ms, MC_PULL_pct_f[CHx], hard_push, fed_count());
+                if (act != SlipAssist::NORMAL)
                 {
-                    g_on_use_low_latch[CHx] = 1u;
-                    g_on_use_jam_latch[CHx] = 1u;
-                }
-                else
-                {
-                    const int pwm_cmd = pwm_out0;
-                    const int ax = (pwm_cmd < 0) ? -pwm_cmd : pwm_cmd;
-
-                    const bool push_hi =
-                        (dir != 0.0f) &&
-                        (((float)pwm_cmd) * dir < 0.0f) &&
-                        (ax > 800);
-
-                    if (push_hi)
-                    {
-                        const uint32_t add_us = (uint32_t)(time_E * 1000000.0f + 0.5f);
-
-                        uint32_t t1 = g_on_use_hi_pwm_us[CHx] + add_us;
-                        if (t1 > 20000000u) t1 = 20000000u;
-                        g_on_use_hi_pwm_us[CHx] = t1;
-
-                        if (t1 >= 20000000u)
-                        {
-                            g_on_use_low_latch[CHx] = 1u;
-                            g_on_use_jam_latch[CHx] = 0u;
-                        }
-                    }
-                    else
-                    {
-                        g_on_use_hi_pwm_us[CHx] = 0u;
-                    }
-                }
-
-                if (g_on_use_low_latch[CHx])
-                {
-                    g_on_use_hi_pwm_us[CHx] = 0u;
-
-                    auto &A = ams[motion_control_ams_num];
-                    if (g_on_use_jam_latch[CHx] && A.now_filament_num == (uint8_t)CHx)
-                        A.pressure = 0xF06Fu;
-
-                    MC_STU_RGB_set(CHx, 0xFF, 0x00, 0x00);
-
-                    PID_speed.clear();
-                    PID_pressure.clear();
-                    pwm_zeroed = 1;
-                    x_prev[CHx] = 0.0f;
-                    Motion_control_set_PWM(CHx, 0);
+                    slip_output(act);
                     return;
                 }
             }
-        }
-        else
-        {
-            g_on_use_hi_pwm_us[CHx] = 0u;
         }
 
         const int pwm_out = pwm_out0;
@@ -2028,16 +2061,8 @@ public:
 _MOTOR_CONTROL MOTOR_CONTROL[4] = {_MOTOR_CONTROL(0), _MOTOR_CONTROL(1), _MOTOR_CONTROL(2), _MOTOR_CONTROL(3)};
 float _MOTOR_CONTROL::x_prev[4] = {0,0,0,0};
 
-void Motion_control_set_PWM(uint8_t CHx, int PWM)
+static void motor_write(uint8_t CHx, uint16_t set1, uint16_t set2)
 {
-    if (CHx >= kChCount) return;
-    if (PWM && !MC_PULL_calibration_is_valid(CHx)) PWM = 0;
-    uint16_t set1 = 0, set2 = 0;
-
-    if (PWM > 0)       set1 = (uint16_t)PWM;
-    else if (PWM < 0)  set2 = (uint16_t)(-PWM);
-    else { set1 = 1000; set2 = 1000; }
-
     switch (CHx)
     {
     case 3:
@@ -2059,6 +2084,25 @@ void Motion_control_set_PWM(uint8_t CHx, int PWM)
     default:
         break;
     }
+}
+
+// Both bridge inputs low: motor released (PWM 0 drives both high = brake).
+static void Motion_control_coast(uint8_t CHx)
+{
+    motor_write(CHx, 0u, 0u);
+}
+
+void Motion_control_set_PWM(uint8_t CHx, int PWM)
+{
+    if (CHx >= kChCount) return;
+    if (PWM && !MC_PULL_calibration_is_valid(CHx)) PWM = 0;
+    uint16_t set1 = 0, set2 = 0;
+
+    if (PWM > 0)       set1 = (uint16_t)PWM;
+    else if (PWM < 0)  set2 = (uint16_t)(-PWM);
+    else { set1 = 1000; set2 = 1000; }
+
+    motor_write(CHx, set1, set2);
 }
 
 // ===== AS5600 distance/speed =====
@@ -2286,7 +2330,8 @@ static void motor_motion_switch(uint64_t time_now)
             {
                 filament_now_position[num] = filament_using;
                 MOTOR_CONTROL[num].set_motion(filament_motion_enum::filament_motion_before_on_use, 300, time_now);
-                MC_STU_RGB_set_latch(num, 0xFFu, 0xFFu, 0x00u, time_now, 0u);
+                if (MOTOR_CONTROL[num].feed_guard.active()) MC_STU_RGB_set_latch(num, 0xFFu, 0x60u, 0x00u, time_now, 0u);
+                else                                        MC_STU_RGB_set_latch(num, 0xFFu, 0xFFu, 0x00u, time_now, 0u);
                 break;
             }
 
@@ -2306,7 +2351,6 @@ static void motor_motion_switch(uint64_t time_now)
                     {
                         g_on_use_low_latch[num] = 0u;
                         g_on_use_jam_latch[num] = 0u;
-                        g_on_use_hi_pwm_us[num] = 0u;
                     }
                     else
                     {
@@ -2316,7 +2360,8 @@ static void motor_motion_switch(uint64_t time_now)
                     }
                 }
 
-                MC_STU_RGB_set_latch(num, 0x00u, 0xD5u, 0x2Au, time_now, 0u);
+                if (MOTOR_CONTROL[num].feed_guard.active()) MC_STU_RGB_set_latch(num, 0xFFu, 0x60u, 0x00u, time_now, 0u);
+                else                                        MC_STU_RGB_set_latch(num, 0x00u, 0xD5u, 0x2Au, time_now, 0u);
                 filament_now_position[num] = filament_sending_out;
                 MOTOR_CONTROL[num].set_motion(filament_motion_enum::filament_motion_send, 100, time_now);
                 break;
@@ -2399,7 +2444,8 @@ static void motor_motion_switch(uint64_t time_now)
             {
                 filament_now_position[num] = filament_using;
                 MOTOR_CONTROL[num].set_motion(filament_motion_enum::filament_motion_pressure_ctrl_on_use, 300, time_now);
-                MC_STU_RGB_set_latch(num, 0x00u, 0xB0u, 0xFFu, time_now, 0u);
+                if (g_slip[num].active()) MC_STU_RGB_set_latch(num, 0xFFu, 0x60u, 0x00u, time_now, 0u);
+                else                      MC_STU_RGB_set_latch(num, 0x00u, 0xB0u, 0xFFu, time_now, 0u);
                 break;
             }
 
@@ -2867,7 +2913,7 @@ void Motion_control_run(int error)
                 g_on_use_jam_latch[ch] = 0u;
             }
 
-            g_on_use_hi_pwm_us[ch] = 0u;
+            g_slip[ch].reset();
         }
     }
 
