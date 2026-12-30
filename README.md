@@ -1,3 +1,35 @@
+# BMCU-C with slip protection (unofficial fork)
+
+> [!NOTE]
+> Unofficial fork of [jarczakpawel/BMCU-C-PJARCZAK](https://github.com/jarczakpawel/BMCU-C-PJARCZAK), based on V11. All credit for the firmware goes to the original author. Please do not report problems with this fork to them.
+
+**What is different from V11** (branch `slip-assist`)
+
+| When | V11 | This fork |
+|---|---|---|
+| Loading, gear slips | keeps feeding at 60 mm/s | slows down to 20 mm/s ([`src/feed_guard.h`](./src/feed_guard.h)) |
+| Loading, filament has arrived but the gear slips | keeps pushing | accepts the reached pressure, pushes again after a 3% drop |
+| Printing, gear has ground the filament | pushes hard, then gives up | feeds slowly in pulses so the extruder can pull the damaged spot through; reports a jam if that fails ([`src/slip_assist.h`](./src/slip_assist.h)) |
+
+The channel LED is **orange** while one of these protections is active.
+
+**Test status**
+
+- Loading protection: works on one A1 mini (printer firmware 01.07) with a BMCU 370C Hall, about 2 m of inlet tube and the `soft_load`, `0.095` build. Other setups are untested.
+- Printing protection: checked in the host simulations in [`test/`](./test) only; its rescue has not been specifically confirmed on hardware.
+
+**Limits**
+
+- Slipping is detected from gear travel and buffer pressure, so slipping before the buffer is under pressure (below about 58%) is not noticed.
+- With high tube friction, loading takes longer because of the slow feed.
+- Flashing erases calibration and filament data. Remove all filament and recalibrate afterwards. If all channels blink red twice and then stay red, one channel failed the start check: look for filament or a pressed microswitch, and check that the feed gears and lever are fully seated.
+
+**中文简介**：基于 V11 的非官方修改版，增加进料打滑减速和打印中打滑救援，触发时通道亮橙灯。进料部分已在一台 A1 mini（约 2 m 进料管）上实测有效，打印救援目前只做过电脑模拟。刷机会清空校准和耗材信息，刷完需重新校准。
+
+Ready-made builds: [Releases of this fork](https://github.com/xiaoxx970/BMCU-C-PJARCZAK/releases). The original README follows.
+
+---
+
 # BMCU Firmware – Calibration and Compatibility Notes
 
 <p align="center">If BMCU firmware or my other open-source projects are useful to you and you would like to support further development:
